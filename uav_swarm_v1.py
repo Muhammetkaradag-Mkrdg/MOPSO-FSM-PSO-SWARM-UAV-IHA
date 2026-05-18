@@ -1,0 +1,1274 @@
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+from dataclasses import dataclass
+
+STATE_SEARCH = 0
+STATE_TRACK = 1
+STATE_CONFIRM = 2
+STATE_RETURN = 3
+STATE_RESUPPLY = 4
+
+STATE_NAMES = {
+    STATE_SEARCH: "SEARCH",
+    STATE_TRACK: "TRACK",
+    STATE_CONFIRM: "CONFIRM",
+    STATE_RETURN: "RETURN",
+    STATE_RESUPPLY: "RESUPPLY",
+}
+
+
+def normalize(v):
+    n = np.linalg.norm(v)
+    if n < 1e-12:
+        return np.zeros_like(v)
+    return v / n
+
+
+def limit_norm(v, max_norm):
+    n = np.linalg.norm(v)
+    if n <= max_norm:
+        return v
+    return v / max(n, 1e-12) * max_norm
+
+
+def perpendicular(v):
+    return np.array([-v[1], v[0]], dtype=float)
+
+
+def bounce_positions(pos, vel, lo, hi):
+    for d in range(2):
+        low_mask = pos[:, d] < lo
+        if np.any(low_mask):
+            pos[low_mask, d] = lo + (lo - pos[low_mask, d])
+            vel[low_mask, d] *= -1.0
+
+        high_mask = pos[:, d] > hi
+        if np.any(high_mask):
+            pos[high_mask, d] = hi - (pos[high_mask, d] - hi)
+            vel[high_mask, d] *= -1.0
+    return pos, vel
+
+
+def nearest_point_idx(point, candidates):
+    d = np.linalg.norm(candidates - point[None, :], axis=1)
+    return int(np.argmin(d))
+
+
+def ring_positions(center, n_points, radius):
+    ang = np.linspace(0.0, 2.0 * np.pi, n_points, endpoint=False)
+    return center[None, :] + np.column_stack((np.cos(ang), np.sin(ang))) * radius
+
+
+def build_components(positions, comm_radius):
+    n = len(positions)
+    adj = np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2) <= comm_radius
+    components = []
+    visited = np.zeros(n, dtype=bool)
+
+    for start in range(n):
+        if visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        comp = [start]
+
+        while stack:
+            node = stack.pop()
+            neighbors = np.where(adj[node])[0]
+            for nb in neighbors:
+                if not visited[nb]:
+                    visited[nb] = True
+                    stack.append(nb)
+                    comp.append(nb)
+
+        components.append(np.array(comp, dtype=int))
+
+    return components
+
+
+def longest_consecutive_true(arr):
+    longest = 0
+    current = 0
+    for val in arr:
+        if val:
+            current += 1
+            longest = max(longest, current)
+        else:
+            current = 0
+    return longest
+
+
+def choose_leader_index(battery, states):
+    active = np.where((states != STATE_RETURN) & (states != STATE_RESUPPLY))[0]
+    if len(active) == 0:
+        active = np.arange(len(battery))
+    return int(active[np.argmin(battery[active])])
+
+
+def build_formation_offsets(n_followers, mode, spacing_long, spacing_lat, arc_radius, arc_angle_deg):
+    offsets = []
+    mode = str(mode).upper()
+
+    if n_followers <= 0:
+        return offsets
+
+    if mode == "V":
+        for slot in range(n_followers):
+            row = slot // 2 + 1
+            side = -1.0 if slot % 2 == 0 else 1.0
+            offsets.append(np.array([-row * spacing_long, side * row * spacing_lat], dtype=float))
+    else:
+        arc_angle = np.deg2rad(arc_angle_deg)
+        angles = np.linspace(-arc_angle / 2.0, arc_angle / 2.0, n_followers)
+        for ang in angles:
+            offsets.append(
+                np.array(
+                    [
+                        -arc_radius * np.cos(ang),
+                        arc_radius * np.sin(ang),
+                    ],
+                    dtype=float,
+                )
+            )
+
+    return offsets
+
+
+def world_from_leader_frame(leader_pos, forward, body_offset):
+    lateral = perpendicular(forward)
+    return leader_pos + body_offset[0] * forward + body_offset[1] * lateral
+
+
+@dataclass
+class Scenario:
+    n_uav: int = 8
+    n_targets: int = 3
+    n_obstacles: int = 4
+    n_supply: int = 3
+
+    map_min: float = 0.0
+    map_max: float = 120.0
+
+    dt: float = 1.0
+    total_steps: int = 160
+    seed: int = 7
+
+    uav_max_speed: float = 2.8
+    uav_max_acc: float = 0.45
+
+    target_speed_min: float = 0.6
+    target_speed_max: float = 1.4
+
+    detect_radius: float = 14.0
+    confirm_radius: float = 16.0
+    confirm_steps_required: int = 4
+    target_memory_steps: int = 30
+
+    safe_distance: float = 5.5
+    neighbor_radius: float = 18.0
+    communication_radius: float = 32.0
+    obstacle_margin: float = 3.0
+
+    cover_grid_size: float = 10.0
+    search_noise: float = 0.08
+
+    battery_capacity: float = 260.0
+    battery_low_threshold: float = 0.28
+    battery_consumption_per_step: float = 1.6
+    resupply_radius: float = 6.5
+    resupply_wait_steps: int = 6
+    return_energy_margin: float = 15.0
+    return_energy_factor: float = 1.35
+
+    track_cover_scale: float = 0.20
+    confirm_cover_scale: float = 0.00
+
+    # Formation
+    formation_enabled: bool = True
+    formation_mode: str = "CRESCENT"   # "V" or "CRESCENT"
+    formation_spacing_long: float = 7.0
+    formation_spacing_lat: float = 6.0
+    formation_arc_radius: float = 12.0
+    formation_arc_angle_deg: float = 120.0
+    formation_search_blend: float = 0.50
+    formation_track_blend: float = 0.75
+    formation_confirm_blend: float = 0.45
+
+    def __post_init__(self):
+        self.rng = np.random.default_rng(self.seed)
+        center_value = (self.map_min + self.map_max) / 2.0
+        self.start_center = np.array([center_value, center_value], dtype=float)
+
+        self.target_start = self.rng.uniform(
+            self.map_min + 20, self.map_max - 20, size=(self.n_targets, 2)
+        )
+
+        target_angles = self.rng.uniform(0.0, 2.0 * np.pi, size=self.n_targets)
+        target_speeds = self.rng.uniform(self.target_speed_min, self.target_speed_max, size=self.n_targets)
+        self.target_vel = np.column_stack((np.cos(target_angles), np.sin(target_angles))) * target_speeds[:, None]
+
+        self.obstacle_centers = self.rng.uniform(
+            self.map_min + 15, self.map_max - 15, size=(self.n_obstacles, 2)
+        )
+        self.obstacle_radii = self.rng.uniform(6.0, 11.0, size=self.n_obstacles)
+
+        self.supply_points = self.rng.uniform(
+            self.map_min + 10, self.map_max - 10, size=(self.n_supply, 2)
+        )
+
+        self.n_grid = int((self.map_max - self.map_min) / self.cover_grid_size)
+
+
+def update_targets(target_pos, target_vel, scn: Scenario):
+    target_pos = target_pos + target_vel * scn.dt
+    target_pos, target_vel = bounce_positions(target_pos, target_vel, scn.map_min, scn.map_max)
+    return target_pos, target_vel
+
+
+def obstacle_force(pos, scn: Scenario):
+    force = np.zeros(2)
+    for center, radius in zip(scn.obstacle_centers, scn.obstacle_radii):
+        vec = pos - center
+        dist = np.linalg.norm(vec)
+        safe_r = radius + scn.obstacle_margin
+        if dist < safe_r + 8.0:
+            strength = max(safe_r + 8.0 - dist, 0.0) / 8.0
+            force += normalize(vec) * (1.0 + 2.5 * strength)
+    return force
+
+
+def coverage_force(pos, coverage_heat, scn: Scenario):
+    gx = int((pos[0] - scn.map_min) // scn.cover_grid_size)
+    gy = int((pos[1] - scn.map_min) // scn.cover_grid_size)
+    gx = np.clip(gx, 0, scn.n_grid - 1)
+    gy = np.clip(gy, 0, scn.n_grid - 1)
+
+    best_score = None
+    best_cell_center = None
+
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            nx = gx + dx
+            ny = gy + dy
+            if 0 <= nx < scn.n_grid and 0 <= ny < scn.n_grid:
+                score = coverage_heat[nx, ny]
+                if best_score is None or score < best_score:
+                    best_score = score
+                    cx = scn.map_min + (nx + 0.5) * scn.cover_grid_size
+                    cy = scn.map_min + (ny + 0.5) * scn.cover_grid_size
+                    best_cell_center = np.array([cx, cy], dtype=float)
+
+    if best_cell_center is None:
+        return np.zeros(2)
+
+    return normalize(best_cell_center - pos)
+
+
+def target_vector(pos, target_pos, target_vel, desired_range=8.0):
+    rel = target_pos - pos
+    dist = np.linalg.norm(rel)
+
+    if dist < 1e-12:
+        return np.zeros(2)
+
+    pursuit = normalize(rel + 1.5 * target_vel)
+    if dist > desired_range:
+        return pursuit
+
+    tangent = normalize(np.array([-rel[1], rel[0]]))
+    return 0.65 * tangent - 0.35 * normalize(rel)
+
+
+def return_force(pos, supply_points):
+    idx = nearest_point_idx(pos, supply_points)
+    return normalize(supply_points[idx] - pos), idx
+
+
+def count_low_battery_entries(battery_traj, threshold):
+    low_mask = battery_traj <= threshold
+    if low_mask.shape[0] <= 1:
+        return int(np.sum(low_mask))
+    entries = (~low_mask[:-1] & low_mask[1:])
+    return int(np.sum(entries))
+
+
+def blend_vectors(a, b, alpha):
+    """
+    alpha=0 => only a
+    alpha=1 => only b
+    """
+    return normalize((1.0 - alpha) * a + alpha * b)
+
+
+def simulate_swarm_fsm(weights, scn: Scenario):
+    weights = np.asarray(weights, dtype=float)
+    (
+        w_sep, w_align, w_coh, w_target, w_obst,
+        w_cover, w_mission, w_noise, w_return, w_orbit, w_form
+    ) = weights
+
+    rng = np.random.default_rng(scn.seed + 99)
+
+    angles = np.linspace(0.0, 2.0 * np.pi, scn.n_uav, endpoint=False)
+    radii = 10.0 + 2.0 * (np.arange(scn.n_uav) % 3)
+
+    uav_pos = scn.start_center + np.column_stack((np.cos(angles), np.sin(angles))) * radii[:, None]
+    uav_vel = np.column_stack((np.cos(angles + np.pi / 2), np.sin(angles + np.pi / 2))) * 0.6
+
+    target_pos = scn.target_start.copy()
+    target_vel = scn.target_vel.copy()
+
+    battery = np.full(scn.n_uav, scn.battery_capacity, dtype=float)
+    resupply_timer = np.zeros(scn.n_uav, dtype=int)
+
+    coverage_heat = np.zeros((scn.n_grid, scn.n_grid), dtype=float)
+
+    local_memory_pos = np.repeat(target_pos[None, :, :], scn.n_uav, axis=0).copy()
+    local_memory_age = np.full((scn.n_uav, scn.n_targets), scn.target_memory_steps + 1, dtype=int)
+
+    detection_count = np.zeros((scn.n_targets, scn.total_steps), dtype=int)
+    confirm_counter = np.zeros(scn.n_targets, dtype=int)
+    target_confirmed_ever = np.zeros(scn.n_targets, dtype=bool)
+
+    uav_traj = np.zeros((scn.total_steps, scn.n_uav, 2))
+    target_traj = np.zeros((scn.total_steps, scn.n_targets, 2))
+    state_traj = np.zeros((scn.total_steps, scn.n_uav), dtype=int)
+    battery_traj = np.zeros((scn.total_steps, scn.n_uav), dtype=float)
+    assigned_target_traj = np.full((scn.total_steps, scn.n_uav), -1, dtype=int)
+    component_count_traj = np.zeros(scn.total_steps, dtype=int)
+    leader_idx_traj = np.full(scn.total_steps, -1, dtype=int)
+
+    total_distance = 0.0
+    collision_penalty = 0.0
+    obstacle_penalty = 0.0
+    isolation_penalty = 0.0
+    battery_penalty = 0.0
+    state_switch_penalty = 0.0
+    fragmentation_penalty = 0.0
+
+    prev_states = np.full(scn.n_uav, STATE_SEARCH, dtype=int)
+
+    for t in range(scn.total_steps):
+        uav_traj[t] = uav_pos
+        target_traj[t] = target_pos
+        battery_traj[t] = battery
+
+        for p in uav_pos:
+            gx = int((p[0] - scn.map_min) // scn.cover_grid_size)
+            gy = int((p[1] - scn.map_min) // scn.cover_grid_size)
+            if 0 <= gx < scn.n_grid and 0 <= gy < scn.n_grid:
+                coverage_heat[gx, gy] += 1.0
+
+        dist_to_targets = np.linalg.norm(uav_pos[:, None, :] - target_pos[None, :, :], axis=2)
+        visible = dist_to_targets <= scn.detect_radius
+
+        components = build_components(uav_pos, scn.communication_radius)
+        component_count_traj[t] = len(components)
+        fragmentation_penalty += max(len(components) - 1, 0) * 0.02
+
+        for h in range(scn.n_targets):
+            visible_count = int(np.sum(visible[:, h]))
+            detection_count[h, t] = visible_count
+
+            if visible_count >= 2:
+                confirm_counter[h] = min(confirm_counter[h] + 1, scn.confirm_steps_required + 3)
+            else:
+                confirm_counter[h] = max(confirm_counter[h] - 1, 0)
+
+            if confirm_counter[h] >= scn.confirm_steps_required:
+                target_confirmed_ever[h] = True
+
+        confirmed_now = confirm_counter >= scn.confirm_steps_required
+
+        local_memory_age += 1
+        for comp in components:
+            for h in range(scn.n_targets):
+                comp_visible = comp[visible[comp, h]]
+                if len(comp_visible) > 0:
+                    estimate = np.mean(
+                        target_pos[h][None, :] + rng.normal(0.0, 0.5, size=(len(comp_visible), 2)),
+                        axis=0
+                    )
+                    local_memory_pos[comp, h, :] = estimate
+                    local_memory_age[comp, h] = 0
+
+        states = np.full(scn.n_uav, STATE_SEARCH, dtype=int)
+        assigned_target = np.full(scn.n_uav, -1, dtype=int)
+
+        for i in range(scn.n_uav):
+            if resupply_timer[i] > 0:
+                states[i] = STATE_RESUPPLY
+                continue
+
+            dist_to_supply = np.min(np.linalg.norm(scn.supply_points - uav_pos[i], axis=1))
+            reserve_needed = scn.return_energy_factor * dist_to_supply * scn.battery_consumption_per_step
+
+            if battery[i] <= reserve_needed + scn.return_energy_margin:
+                states[i] = STATE_RETURN
+                continue
+
+            visible_targets = np.where(visible[i])[0]
+            if len(visible_targets) > 0:
+                nearest_visible = visible_targets[np.argmin(dist_to_targets[i, visible_targets])]
+                assigned_target[i] = int(nearest_visible)
+                states[i] = STATE_CONFIRM if confirmed_now[nearest_visible] else STATE_TRACK
+            else:
+                known_targets = np.where(local_memory_age[i] <= scn.target_memory_steps)[0]
+                if len(known_targets) > 0:
+                    d_mem = np.linalg.norm(local_memory_pos[i, known_targets, :] - uav_pos[i][None, :], axis=1)
+                    chosen = int(known_targets[np.argmin(d_mem)])
+                    assigned_target[i] = chosen
+                    states[i] = STATE_CONFIRM if confirmed_now[chosen] else STATE_TRACK
+                else:
+                    states[i] = STATE_SEARCH
+
+        state_switch_penalty += 0.03 * np.sum(states != prev_states)
+        prev_states = states.copy()
+
+        state_traj[t] = states
+        assigned_target_traj[t] = assigned_target
+
+        # Leader selection: lowest-battery active UAV
+        leader_idx = choose_leader_index(battery, states)
+        leader_idx_traj[t] = leader_idx
+
+        # Leader mission direction and formation slots
+        leader_forward = normalize(uav_vel[leader_idx]) if np.linalg.norm(uav_vel[leader_idx]) > 1e-6 else np.array([1.0, 0.0])
+        if states[leader_idx] == STATE_RETURN:
+            leader_task_dir, _ = return_force(uav_pos[leader_idx], scn.supply_points)
+            leader_forward = blend_vectors(leader_forward, leader_task_dir, 0.6)
+        elif states[leader_idx] in (STATE_TRACK, STATE_CONFIRM) and assigned_target[leader_idx] >= 0:
+            h_lead = assigned_target[leader_idx]
+            lead_mem = local_memory_pos[leader_idx, h_lead]
+            leader_task_dir = normalize(lead_mem - uav_pos[leader_idx])
+            leader_forward = blend_vectors(leader_forward, leader_task_dir, 0.6)
+        elif states[leader_idx] == STATE_SEARCH:
+            leader_task_dir = coverage_force(uav_pos[leader_idx], coverage_heat, scn)
+            leader_forward = blend_vectors(leader_forward, leader_task_dir, 0.5)
+
+        formation_targets = {}
+        if scn.formation_enabled:
+            follower_ids = [i for i in range(scn.n_uav) if i != leader_idx and states[i] in (STATE_SEARCH, STATE_TRACK, STATE_CONFIRM)]
+            follower_ids = sorted(follower_ids, key=lambda idx: np.linalg.norm(uav_pos[idx] - uav_pos[leader_idx]))
+            body_offsets = build_formation_offsets(
+                len(follower_ids),
+                scn.formation_mode,
+                scn.formation_spacing_long,
+                scn.formation_spacing_lat,
+                scn.formation_arc_radius,
+                scn.formation_arc_angle_deg,
+            )
+            for idx, body_offset in zip(follower_ids, body_offsets):
+                formation_targets[idx] = world_from_leader_frame(uav_pos[leader_idx], leader_forward, body_offset)
+
+        confirm_slots = {}
+        for h in np.where(confirmed_now)[0]:
+            confirm_agents = np.where((states == STATE_CONFIRM) & (assigned_target == h))[0]
+            if len(confirm_agents) > 0:
+                confirm_slots[h] = ring_positions(target_pos[h], len(confirm_agents), radius=0.9 * scn.confirm_radius)
+
+        new_vel = uav_vel.copy()
+
+        for i in range(scn.n_uav):
+            if states[i] == STATE_RESUPPLY:
+                new_vel[i] = np.zeros(2)
+                continue
+
+            diffs = uav_pos - uav_pos[i]
+            dists = np.linalg.norm(diffs, axis=1)
+            neighbor_mask = (dists > 1e-9) & (dists < scn.neighbor_radius)
+            neighbors = np.where(neighbor_mask)[0]
+
+            f_sep = np.zeros(2)
+            f_align = np.zeros(2)
+            f_coh = np.zeros(2)
+
+            if len(neighbors) > 0:
+                for j in neighbors:
+                    away = uav_pos[i] - uav_pos[j]
+                    dj = np.linalg.norm(away)
+                    if dj < scn.safe_distance * 2.2:
+                        f_sep += away / max(dj ** 2, 1e-6) * 2.5
+
+                f_align = normalize(np.mean(uav_vel[neighbors], axis=0) - uav_vel[i])
+                f_coh = normalize(np.mean(uav_pos[neighbors], axis=0) - uav_pos[i])
+            else:
+                isolation_penalty += 0.01
+
+            f_obst = obstacle_force(uav_pos[i], scn)
+            f_cover = coverage_force(uav_pos[i], coverage_heat, scn)
+
+            f_target = np.zeros(2)
+            f_orbit = np.zeros(2)
+            f_form = np.zeros(2)
+            mission_bias = np.zeros(2)
+            noise = np.zeros(2)
+
+            is_follower = (i != leader_idx) and (i in formation_targets)
+
+            if is_follower:
+                f_form = normalize(formation_targets[i] - uav_pos[i])
+
+            if states[i] == STATE_RETURN:
+                f_ret, _ = return_force(uav_pos[i], scn.supply_points)
+                f_target = f_ret
+                mission_bias = f_ret
+                noise = np.zeros(2)
+
+            elif states[i] == STATE_TRACK:
+                noise = np.zeros(2)
+                f_cover *= scn.track_cover_scale
+
+                if assigned_target[i] >= 0:
+                    h = assigned_target[i]
+                    mem_pos = local_memory_pos[i, h]
+                    mem_vel = target_vel[h]
+                    desired_range = 1.2 * scn.detect_radius
+                    f_target = target_vector(uav_pos[i], mem_pos, mem_vel, desired_range=desired_range)
+                    mission_bias = normalize(mem_pos - uav_pos[i])
+
+                    if is_follower:
+                        f_target *= 0.35
+                        mission_bias = blend_vectors(mission_bias, f_form, scn.formation_track_blend)
+
+            elif states[i] == STATE_CONFIRM:
+                noise = np.zeros(2)
+                f_cover *= scn.confirm_cover_scale
+
+                if assigned_target[i] >= 0:
+                    h = assigned_target[i]
+                    mem_pos = local_memory_pos[i, h]
+                    mem_vel = target_vel[h]
+                    desired_range = 0.9 * scn.confirm_radius
+                    f_target = target_vector(uav_pos[i], mem_pos, mem_vel, desired_range=desired_range)
+
+                    if h in confirm_slots:
+                        agents = np.where((states == STATE_CONFIRM) & (assigned_target == h))[0]
+                        slot_index = int(np.where(agents == i)[0][0])
+                        slot_point = confirm_slots[h][slot_index]
+                        f_orbit = normalize(slot_point - uav_pos[i])
+
+                    mission_bias = normalize(mem_pos - uav_pos[i])
+
+                    if is_follower:
+                        f_target *= 0.25
+                        mission_bias = blend_vectors(mission_bias, f_form, scn.formation_confirm_blend)
+
+            else:
+                mission_bias = f_cover
+                noise = normalize(rng.normal(0.0, 1.0, size=2)) * scn.search_noise
+                if is_follower:
+                    mission_bias = blend_vectors(mission_bias, f_form, scn.formation_search_blend)
+
+            acc = (
+                w_sep * f_sep
+                + w_align * f_align
+                + w_coh * f_coh
+                + w_target * f_target
+                + w_obst * f_obst
+                + w_cover * f_cover
+                + w_mission * mission_bias
+                + w_noise * noise
+                + w_return * (f_target if states[i] == STATE_RETURN else np.zeros(2))
+                + w_orbit * f_orbit
+                + w_form * f_form
+            )
+
+            acc = limit_norm(acc, scn.uav_max_acc)
+            new_vel[i] = limit_norm(uav_vel[i] + acc * scn.dt, scn.uav_max_speed)
+
+        step_move = np.linalg.norm(new_vel * scn.dt, axis=1)
+        total_distance += float(np.sum(step_move))
+
+        uav_pos = np.clip(uav_pos + new_vel * scn.dt, scn.map_min, scn.map_max)
+        uav_vel = new_vel
+
+        battery -= scn.battery_consumption_per_step * step_move
+        battery = np.maximum(battery, 0.0)
+
+        for i in range(scn.n_uav):
+            if states[i] == STATE_RETURN:
+                supply_idx = nearest_point_idx(uav_pos[i], scn.supply_points)
+                if np.linalg.norm(uav_pos[i] - scn.supply_points[supply_idx]) <= scn.resupply_radius:
+                    resupply_timer[i] = scn.resupply_wait_steps
+                    uav_vel[i] = np.zeros(2)
+            elif states[i] == STATE_RESUPPLY:
+                resupply_timer[i] -= 1
+                if resupply_timer[i] <= 0:
+                    battery[i] = scn.battery_capacity
+
+        battery_penalty += 5.0 * np.sum((battery <= 1e-9) & (resupply_timer == 0))
+
+        pair_dist = np.linalg.norm(uav_pos[:, None, :] - uav_pos[None, :, :], axis=2)
+        iu = np.triu_indices(scn.n_uav, 1)
+        pair_vals = pair_dist[iu]
+        collision_penalty += 2.0 * np.sum(np.maximum(scn.safe_distance - pair_vals, 0.0))
+
+        for p in uav_pos:
+            for center, radius in zip(scn.obstacle_centers, scn.obstacle_radii):
+                dist = np.linalg.norm(p - center)
+                if dist < radius + scn.obstacle_margin:
+                    obstacle_penalty += 3.0 * (radius + scn.obstacle_margin - dist)
+
+        target_pos, target_vel = update_targets(target_pos, target_vel, scn)
+
+    tracked_targets = int(np.sum(target_confirmed_ever))
+    confirmed_observations = int(np.sum(detection_count >= 2))
+    coverage_cells = int(np.sum(coverage_heat > 0))
+
+    low_threshold = scn.battery_capacity * scn.battery_low_threshold
+    low_battery_events = count_low_battery_entries(battery_traj, low_threshold)
+
+    continuity_scores = []
+    for h in range(scn.n_targets):
+        continuity_scores.append(
+            longest_consecutive_true(detection_count[h] >= 2) / max(scn.total_steps, 1)
+        )
+    mean_tracking_continuity = float(np.mean(continuity_scores)) if continuity_scores else 0.0
+
+    flat_positions = uav_traj.reshape(-1, 2)
+    supply_penalty = 0.0
+    for sp in scn.supply_points:
+        supply_penalty += np.min(np.linalg.norm(flat_positions - sp, axis=1))
+
+    total_penalty = (
+        collision_penalty
+        + obstacle_penalty
+        + isolation_penalty
+        + battery_penalty
+        + state_switch_penalty
+        + fragmentation_penalty
+    )
+
+    objectives = np.array([
+        total_distance,
+        -coverage_cells,
+        -confirmed_observations,
+        -tracked_targets,
+        supply_penalty,
+        low_battery_events,
+    ], dtype=float)
+
+    info = {
+        "uav_traj": uav_traj,
+        "target_traj": target_traj,
+        "state_traj": state_traj,
+        "battery_traj": battery_traj,
+        "coverage_heat": coverage_heat,
+        "coverage_cells": coverage_cells,
+        "confirmed_observations": confirmed_observations,
+        "tracked_targets": tracked_targets,
+        "total_distance": total_distance,
+        "supply_penalty": supply_penalty,
+        "low_battery_events": low_battery_events,
+        "penalty": total_penalty,
+        "detection_count": detection_count,
+        "target_confirmed_ever": target_confirmed_ever,
+        "assigned_target_traj": assigned_target_traj,
+        "component_count_traj": component_count_traj,
+        "mean_tracking_continuity": mean_tracking_continuity,
+        "leader_idx_traj": leader_idx_traj,
+        "penalty_collision": collision_penalty,
+        "penalty_obstacle": obstacle_penalty,
+        "penalty_isolation": isolation_penalty,
+        "penalty_battery": battery_penalty,
+        "penalty_state_switch": state_switch_penalty,
+        "penalty_fragmentation": fragmentation_penalty,
+    }
+
+    return objectives, total_penalty, info
+
+
+class WeightMOPSO:
+    def __init__(self, scenario: Scenario, n_particles=18, n_iterations=24, archive_size=22):
+        self.scn = scenario
+        self.n_particles = n_particles
+        self.n_iterations = n_iterations
+        self.archive_size = archive_size
+
+        self.bounds = np.array([
+            [0.5, 4.0],   # sep
+            [0.0, 3.0],   # align
+            [0.0, 3.0],   # coh
+            [0.5, 4.0],   # target
+            [1.0, 5.0],   # obst
+            [0.0, 3.0],   # cover
+            [0.0, 3.0],   # mission
+            [0.0, 0.6],   # noise
+            [0.5, 4.0],   # return
+            [0.0, 3.0],   # orbit
+            [0.0, 4.0],   # formation
+        ], dtype=float)
+
+        self.n_var = self.bounds.shape[0]
+        self.n_obj = 6
+
+        self.positions = None
+        self.velocities = None
+        self.pbest_positions = None
+        self.pbest_fits = None
+        self.archive = []
+
+    def dominates(self, fit_a, fit_b, eps_pen=5.0, eps_obj=1e-9):
+        obj_a, pen_a = fit_a
+        obj_b, pen_b = fit_b
+
+        if pen_a < pen_b - eps_pen:
+            return True
+        if pen_a > pen_b + eps_pen:
+            return False
+
+        return np.all(obj_a <= obj_b + eps_obj) and np.any(obj_a < obj_b - eps_obj)
+
+    def crowding_distance(self, score_matrix):
+        n = len(score_matrix)
+        if n <= 2:
+            return np.full(n, np.inf)
+
+        cd = np.zeros(n)
+        for j in range(score_matrix.shape[1]):
+            order = np.argsort(score_matrix[:, j])
+            cd[order[0]] = np.inf
+            cd[order[-1]] = np.inf
+
+            lo = score_matrix[order[0], j]
+            hi = score_matrix[order[-1], j]
+            if hi - lo < 1e-12:
+                continue
+
+            for i in range(1, n - 1):
+                cd[order[i]] += (
+                    score_matrix[order[i + 1], j] - score_matrix[order[i - 1], j]
+                ) / (hi - lo)
+
+        return cd
+
+    def update_archive(self, positions, fits):
+        candidates = list(self.archive)
+        for pos, fit in zip(positions, fits):
+            candidates.append((pos.copy(), (fit[0].copy(), fit[1])))
+
+        non_dominated = []
+        for i in range(len(candidates)):
+            dominated = False
+            for j in range(len(candidates)):
+                if i != j and self.dominates(candidates[j][1], candidates[i][1]):
+                    dominated = True
+                    break
+            if not dominated:
+                non_dominated.append(candidates[i])
+
+        if len(non_dominated) > self.archive_size:
+            score_matrix = np.array([fit[0] for _, fit in non_dominated])
+            cd = self.crowding_distance(score_matrix)
+            keep_idx = np.argsort(cd)[::-1][:self.archive_size]
+            non_dominated = [non_dominated[i] for i in keep_idx]
+
+        self.archive = non_dominated
+
+    def select_leader(self):
+        if not self.archive:
+            idx = np.random.randint(self.n_particles)
+            return self.positions[idx].copy()
+
+        if len(self.archive) == 1:
+            return self.archive[0][0].copy()
+
+        score_matrix = np.array([fit[0] for _, fit in self.archive])
+        cd = self.crowding_distance(score_matrix)
+
+        if np.all(np.isinf(cd)):
+            idx = np.random.randint(len(self.archive))
+            return self.archive[idx][0].copy()
+
+        finite_vals = cd[np.isfinite(cd)]
+        adjusted = np.where(np.isinf(cd), np.max(finite_vals) * 2.0, cd)
+        prob = adjusted / np.sum(adjusted)
+        idx = np.random.choice(len(self.archive), p=prob)
+        return self.archive[idx][0].copy()
+
+    def initialize(self):
+        low = self.bounds[:, 0]
+        high = self.bounds[:, 1]
+        rng = np.random.default_rng(self.scn.seed + 11)
+
+        self.positions = rng.uniform(low, high, size=(self.n_particles, self.n_var))
+        self.velocities = rng.uniform(-0.2, 0.2, size=(self.n_particles, self.n_var))
+
+        fits = []
+        for p in self.positions:
+            obj, pen, _ = simulate_swarm_fsm(p, self.scn)
+            fits.append((obj, pen))
+
+        self.pbest_positions = self.positions.copy()
+        self.pbest_fits = [(f[0].copy(), f[1]) for f in fits]
+        self.update_archive(self.positions, fits)
+
+    def run(self):
+        self.initialize()
+
+        low = self.bounds[:, 0]
+        high = self.bounds[:, 1]
+        rng = np.random.default_rng(self.scn.seed + 22)
+
+        for it in range(self.n_iterations):
+            inertia = 0.9 - 0.5 * (it / max(1, self.n_iterations - 1))
+            current_fits = []
+
+            for i in range(self.n_particles):
+                leader = self.select_leader()
+                r1 = rng.random(self.n_var)
+                r2 = rng.random(self.n_var)
+
+                self.velocities[i] = (
+                    inertia * self.velocities[i]
+                    + 1.4 * r1 * (self.pbest_positions[i] - self.positions[i])
+                    + 1.6 * r2 * (leader - self.positions[i])
+                )
+
+                self.velocities[i] = np.clip(self.velocities[i], -0.3, 0.3)
+                self.positions[i] = np.clip(self.positions[i] + self.velocities[i], low, high)
+
+                obj, pen, _ = simulate_swarm_fsm(self.positions[i], self.scn)
+                fit = (obj, pen)
+                current_fits.append(fit)
+
+                if self.dominates(fit, self.pbest_fits[i]) or (
+                    not self.dominates(self.pbest_fits[i], fit) and rng.random() < 0.4
+                ):
+                    self.pbest_positions[i] = self.positions[i].copy()
+                    self.pbest_fits[i] = (obj.copy(), pen)
+
+            self.update_archive(self.positions, current_fits)
+
+            if it == 0 or (it + 1) % 5 == 0 or it == self.n_iterations - 1:
+                best_pen = min(fit[1] for _, fit in self.archive) if self.archive else float("inf")
+                print(
+                    f"Iterasyon {it+1}/{self.n_iterations} | "
+                    f"Arşiv: {len(self.archive)} | En düşük ceza: {best_pen:.2f}"
+                )
+
+        return self.archive
+
+
+def select_representative_solution(archive):
+    if not archive:
+        return None
+
+    ranked = sorted(
+        archive,
+        key=lambda item: (
+            item[1][1],
+            item[1][0][3],
+            item[1][0][2],
+            item[1][0][1],
+            item[1][0][0],
+            item[1][0][4],
+            item[1][0][5],
+        )
+    )
+    return ranked[0]
+
+
+def summarize_solution(best_weights, scn: Scenario):
+    _, penalty, info = simulate_swarm_fsm(best_weights, scn)
+    state_traj = info["state_traj"]
+    state_counts = {STATE_NAMES[s]: int(np.sum(state_traj == s)) for s in STATE_NAMES}
+
+    transition_matrix = np.zeros((5, 5), dtype=int)
+    for t in range(1, scn.total_steps):
+        prev_s = state_traj[t - 1]
+        curr_s = state_traj[t]
+        for i in range(scn.n_uav):
+            transition_matrix[prev_s[i], curr_s[i]] += 1
+
+    leader_usage = np.bincount(info["leader_idx_traj"], minlength=scn.n_uav)
+
+    summary = {
+        "Toplam Mesafe": round(info["total_distance"], 2),
+        "Kapsanan Hücre": int(info["coverage_cells"]),
+        "Doğrulanmış Gözlem": int(info["confirmed_observations"]),
+        "Takip Edilen Hedef": int(info["tracked_targets"]),
+        "Düşük Batarya Olayı": int(info["low_battery_events"]),
+        "Ortalama Takip Sürekliliği": round(info["mean_tracking_continuity"], 3),
+        "Lojistik Yakınlık": round(info["supply_penalty"], 2),
+        "Toplam Ceza": round(penalty, 2),
+        "Ortalama Bileşen Sayısı": round(float(np.mean(info["component_count_traj"])), 3),
+    }
+
+    penalty_logs = {
+        "Çarpışma Cezası": round(info["penalty_collision"], 2),
+        "Engel Cezası": round(info["penalty_obstacle"], 2),
+        "İzolasyon Cezası": round(info["penalty_isolation"], 2),
+        "Batarya Cezası": round(info["penalty_battery"], 2),
+        "Durum Geçiş Cezası": round(info["penalty_state_switch"], 2),
+        "Parçalanma Cezası": round(info["penalty_fragmentation"], 2),
+    }
+
+    leader_logs = {f"İHA-{i+1} liderlik adımı": int(leader_usage[i]) for i in range(scn.n_uav)}
+
+    return summary, state_counts, transition_matrix, info, penalty_logs, leader_logs
+
+
+def robustness_benchmark(best_weights, base_scn: Scenario, trial_seeds=(11, 22, 33, 44, 55)):
+    rows = []
+
+    for seed in trial_seeds:
+        scn = Scenario(
+            n_uav=base_scn.n_uav,
+            n_targets=base_scn.n_targets,
+            n_obstacles=base_scn.n_obstacles,
+            n_supply=base_scn.n_supply,
+            map_min=base_scn.map_min,
+            map_max=base_scn.map_max,
+            dt=base_scn.dt,
+            total_steps=base_scn.total_steps,
+            seed=int(seed),
+            uav_max_speed=base_scn.uav_max_speed,
+            uav_max_acc=base_scn.uav_max_acc,
+            target_speed_min=base_scn.target_speed_min,
+            target_speed_max=base_scn.target_speed_max,
+            detect_radius=base_scn.detect_radius,
+            confirm_radius=base_scn.confirm_radius,
+            confirm_steps_required=base_scn.confirm_steps_required,
+            target_memory_steps=base_scn.target_memory_steps,
+            safe_distance=base_scn.safe_distance,
+            neighbor_radius=base_scn.neighbor_radius,
+            communication_radius=base_scn.communication_radius,
+            obstacle_margin=base_scn.obstacle_margin,
+            cover_grid_size=base_scn.cover_grid_size,
+            search_noise=base_scn.search_noise,
+            battery_capacity=base_scn.battery_capacity,
+            battery_low_threshold=base_scn.battery_low_threshold,
+            battery_consumption_per_step=base_scn.battery_consumption_per_step,
+            resupply_radius=base_scn.resupply_radius,
+            resupply_wait_steps=base_scn.resupply_wait_steps,
+            return_energy_margin=base_scn.return_energy_margin,
+            return_energy_factor=base_scn.return_energy_factor,
+            track_cover_scale=base_scn.track_cover_scale,
+            confirm_cover_scale=base_scn.confirm_cover_scale,
+            formation_enabled=base_scn.formation_enabled,
+            formation_mode=base_scn.formation_mode,
+            formation_spacing_long=base_scn.formation_spacing_long,
+            formation_spacing_lat=base_scn.formation_spacing_lat,
+            formation_arc_radius=base_scn.formation_arc_radius,
+            formation_arc_angle_deg=base_scn.formation_arc_angle_deg,
+            formation_search_blend=base_scn.formation_search_blend,
+            formation_track_blend=base_scn.formation_track_blend,
+            formation_confirm_blend=base_scn.formation_confirm_blend,
+        )
+
+        _, penalty, info = simulate_swarm_fsm(best_weights, scn)
+        rows.append([
+            seed,
+            info["total_distance"],
+            info["coverage_cells"],
+            info["confirmed_observations"],
+            info["tracked_targets"],
+            info["supply_penalty"],
+            info["low_battery_events"],
+            info["mean_tracking_continuity"],
+            penalty,
+            float(np.mean(info["component_count_traj"])),
+        ])
+
+    data = np.array(rows, dtype=float)
+    return {
+        "columns": [
+            "seed",
+            "total_distance",
+            "coverage_cells",
+            "confirmed_observations",
+            "tracked_targets",
+            "supply_penalty",
+            "low_battery_events",
+            "tracking_continuity",
+            "penalty",
+            "mean_components",
+        ],
+        "rows": rows,
+        "mean": np.mean(data[:, 1:], axis=0),
+        "std": np.std(data[:, 1:], axis=0),
+    }
+
+
+def plot_solution(best_weights, scn: Scenario):
+    _, penalty, info = simulate_swarm_fsm(best_weights, scn)
+    uav_traj = info["uav_traj"]
+    target_traj = info["target_traj"]
+    leader_idx_traj = info["leader_idx_traj"]
+
+    plt.figure(figsize=(11, 9))
+    for center, radius in zip(scn.obstacle_centers, scn.obstacle_radii):
+        circle = plt.Circle(center, radius, alpha=0.25)
+        plt.gca().add_patch(circle)
+
+    plt.scatter(scn.supply_points[:, 0], scn.supply_points[:, 1], marker="P", s=140, label="İkmal Noktaları")
+    plt.scatter(scn.target_start[:, 0], scn.target_start[:, 1], marker="^", s=140, label="Hedef Başlangıçları")
+
+    for i in range(scn.n_uav):
+        plt.plot(uav_traj[:, i, 0], uav_traj[:, i, 1], linewidth=1.7, label=f"İHA-{i+1}")
+        plt.scatter(uav_traj[0, i, 0], uav_traj[0, i, 1], s=25)
+
+    # Leader path segments
+    leader_xy = np.array([uav_traj[t, leader_idx_traj[t], :] for t in range(scn.total_steps)])
+    plt.plot(leader_xy[:, 0], leader_xy[:, 1], color="black", linewidth=2.5, linestyle=":", label="Lider İzi")
+
+    for h in range(scn.n_targets):
+        plt.plot(
+            target_traj[:, h, 0],
+            target_traj[:, h, 1],
+            linestyle="--",
+            linewidth=2.0,
+            alpha=0.85,
+            label=f"Hedef-{h+1}",
+        )
+
+    plt.xlim(scn.map_min, scn.map_max)
+    plt.ylim(scn.map_min, scn.map_max)
+    plt.grid(True)
+    plt.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0))
+    plt.title(
+        f"Lider-Takipçi Formasyonlu Çözüm ({scn.formation_mode})\n"
+        f"Mesafe={info['total_distance']:.1f}, "
+        f"Kapsama={info['coverage_cells']}, "
+        f"Doğrulanmış Gözlem={info['confirmed_observations']}, "
+        f"Takip Edilen Hedef={info['tracked_targets']}, "
+        f"Ceza={penalty:.1f}"
+    )
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_coverage_heatmap(best_weights, scn: Scenario):
+    _, _, info = simulate_swarm_fsm(best_weights, scn)
+    heat = info["coverage_heat"]
+
+    plt.figure(figsize=(7, 6))
+    plt.imshow(
+        heat.T,
+        origin="lower",
+        extent=[scn.map_min, scn.map_max, scn.map_min, scn.map_max],
+        aspect="auto",
+    )
+    plt.colorbar(label="Ziyaret Yoğunluğu")
+    plt.title("Alan Kapsama Isı Haritası")
+    plt.xlabel("X")
+    plt.ylabel("Y")
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_state_statistics(best_weights, scn: Scenario):
+    _, _, info = simulate_swarm_fsm(best_weights, scn)
+    state_traj = info["state_traj"]
+    counts = np.zeros((scn.total_steps, 5), dtype=int)
+
+    for s in range(5):
+        counts[:, s] = np.sum(state_traj == s, axis=1)
+
+    plt.figure(figsize=(10, 5))
+    for s in range(5):
+        plt.plot(counts[:, s], linewidth=2, label=STATE_NAMES[s])
+
+    plt.title("Zaman İçinde İHA Görev Durumları")
+    plt.xlabel("Adım")
+    plt.ylabel("İHA Sayısı")
+    plt.grid(True)
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_battery_statistics(best_weights, scn: Scenario):
+    _, _, info = simulate_swarm_fsm(best_weights, scn)
+    battery_traj = info["battery_traj"]
+
+    plt.figure(figsize=(10, 5))
+    for i in range(scn.n_uav):
+        plt.plot(battery_traj[:, i], linewidth=1.8, label=f"İHA-{i+1}")
+
+    plt.axhline(
+        scn.battery_capacity * scn.battery_low_threshold,
+        linestyle="--",
+        linewidth=2,
+        label="Düşük Batarya Eşiği",
+    )
+    plt.title("İHA Batarya Seviyeleri")
+    plt.xlabel("Adım")
+    plt.ylabel("Batarya")
+    plt.grid(True)
+    plt.legend(loc="upper right", ncol=2)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_transition_matrix(best_weights, scn: Scenario):
+    _, _, transition_matrix, _, _, _ = summarize_solution(best_weights, scn)
+
+    plt.figure(figsize=(7, 6))
+    plt.imshow(transition_matrix, aspect="auto")
+    plt.colorbar(label="Geçiş Sayısı")
+    plt.xticks(range(5), [STATE_NAMES[i] for i in range(5)], rotation=45)
+    plt.yticks(range(5), [STATE_NAMES[i] for i in range(5)])
+    plt.xlabel("Sonraki Durum")
+    plt.ylabel("Önceki Durum")
+    plt.title("Görev Durumu Geçiş Matrisi")
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_penalty_breakdown(best_weights, scn: Scenario):
+    _, _, _, _, penalty_logs, _ = summarize_solution(best_weights, scn)
+    names = list(penalty_logs.keys())
+    values = list(penalty_logs.values())
+
+    plt.figure(figsize=(9, 5))
+    plt.bar(names, values)
+    plt.xticks(rotation=30, ha="right")
+    plt.title("Ceza Bileşenleri Ayrışımı")
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_leader_timeline(best_weights, scn: Scenario):
+    _, _, info = simulate_swarm_fsm(best_weights, scn)
+    leader_idx_traj = info["leader_idx_traj"]
+
+    plt.figure(figsize=(10, 4))
+    plt.plot(leader_idx_traj + 1, linewidth=2)
+    plt.yticks(range(1, scn.n_uav + 1))
+    plt.xlabel("Adım")
+    plt.ylabel("Lider İHA")
+    plt.title("Zaman İçinde Lider Seçimi (En Düşük Batarya)")
+    plt.grid(True)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_robustness_benchmark(best_weights, scn: Scenario):
+    bench = robustness_benchmark(best_weights, scn)
+    metric_names = bench["columns"][1:]
+    mean_vals = bench["mean"]
+    std_vals = bench["std"]
+    x = np.arange(len(metric_names))
+
+    plt.figure(figsize=(12, 5))
+    plt.bar(x, mean_vals)
+    plt.errorbar(x, mean_vals, yerr=std_vals, fmt='none')
+    plt.xticks(x, metric_names, rotation=45, ha="right")
+    plt.title("Çok Senaryolu Dayanıklılık Analizi (Ortalama ± Std)")
+    plt.tight_layout()
+    plt.show()
+
+
+def animate_solution(best_weights, scn: Scenario, frame_stride=2):
+    _, _, info = simulate_swarm_fsm(best_weights, scn)
+    uav_traj = info["uav_traj"]
+    target_traj = info["target_traj"]
+    state_traj = info["state_traj"]
+    leader_idx_traj = info["leader_idx_traj"]
+
+    frame_indices = list(range(0, scn.total_steps, max(frame_stride, 1)))
+
+    fig, ax = plt.subplots(figsize=(9, 8))
+    ax.set_xlim(scn.map_min, scn.map_max)
+    ax.set_ylim(scn.map_min, scn.map_max)
+    ax.set_title("Sürü Simülasyonu Animasyonu")
+    ax.grid(True)
+
+    for center, radius in zip(scn.obstacle_centers, scn.obstacle_radii):
+        circle = plt.Circle(center, radius, alpha=0.25)
+        ax.add_patch(circle)
+
+    ax.scatter(scn.supply_points[:, 0], scn.supply_points[:, 1], marker="P", s=120)
+
+    uav_scatter = ax.scatter([], [], s=50)
+    target_scatter = ax.scatter([], [], marker="^", s=90)
+    leader_scatter = ax.scatter([], [], marker="*", s=220)
+    time_text = ax.text(0.02, 0.98, "", transform=ax.transAxes, va="top")
+
+    def update(frame_idx):
+        t = frame_indices[frame_idx]
+        uav_scatter.set_offsets(uav_traj[t])
+        target_scatter.set_offsets(target_traj[t])
+        leader_scatter.set_offsets(uav_traj[t, leader_idx_traj[t]][None, :])
+
+        state_counts = {STATE_NAMES[s]: int(np.sum(state_traj[t] == s)) for s in STATE_NAMES}
+        time_text.set_text(
+            f"Adım: {t}\n"
+            f"Lider: İHA-{leader_idx_traj[t]+1}\n"
+            f"S:{state_counts['SEARCH']} "
+            f"T:{state_counts['TRACK']} "
+            f"C:{state_counts['CONFIRM']} "
+            f"R:{state_counts['RETURN']} "
+            f"RS:{state_counts['RESUPPLY']}"
+        )
+        return uav_scatter, target_scatter, leader_scatter, time_text
+
+    anim = FuncAnimation(fig, update, frames=len(frame_indices), interval=120, blit=False, repeat=True)
+    plt.show()
+    return anim
+
+
+if __name__ == "__main__":
+    scn = Scenario()
+
+    optimizer = WeightMOPSO(
+        scenario=scn,
+        n_particles=18,
+        n_iterations=24,
+        archive_size=22,
+    )
+
+    archive = optimizer.run()
+
+    if not archive:
+        print("Arşiv boş. Uygun çözüm bulunamadı.")
+        raise SystemExit(0)
+
+    selected = select_representative_solution(archive)
+    best_weights, (best_obj, best_pen) = selected
+
+    print("\nSeçilen temsilci çözüm:")
+    print("-" * 85)
+    print("Ağırlıklar [sep, align, coh, target, obst, cover, mission, noise, return, orbit, form]:")
+    print(np.round(best_weights, 3))
+    print(f"Formasyon Modu             : {scn.formation_mode}")
+    print(f"Toplam Mesafe              : {best_obj[0]:.2f}")
+    print(f"Kapsanan Hücre             : {-best_obj[1]:.0f}")
+    print(f"Doğrulanmış Gözlem         : {-best_obj[2]:.0f}")
+    print(f"Takip Edilen Hedef         : {int(round(-best_obj[3]))} / {scn.n_targets}")
+    print(f"Lojistik Yakınlık          : {best_obj[4]:.2f}")
+    print(f"Düşük Batarya Olayı        : {int(round(best_obj[5]))}")
+    print(f"Toplam Ceza                : {best_pen:.2f}")
+
+    summary, state_counts, transition_matrix, info, penalty_logs, leader_logs = summarize_solution(best_weights, scn)
+
+    print("\nÖzet Metrikler:")
+    for k, v in summary.items():
+        print(f"- {k:28}: {v}")
+
+    print("\nCeza Logları:")
+    for k, v in penalty_logs.items():
+        print(f"- {k:28}: {v}")
+
+    print("\nDurum Kullanım Sayıları:")
+    for k, v in state_counts.items():
+        print(f"- {k:10}: {v}")
+
+    print("\nLider Logları:")
+    for k, v in leader_logs.items():
+        print(f"- {k:20}: {v}")
+
+    plot_solution(best_weights, scn)
+    plot_coverage_heatmap(best_weights, scn)
+    plot_state_statistics(best_weights, scn)
+    plot_battery_statistics(best_weights, scn)
+    plot_transition_matrix(best_weights, scn)
+    plot_penalty_breakdown(best_weights, scn)
+    plot_leader_timeline(best_weights, scn)
+    plot_robustness_benchmark(best_weights, scn)
+    animate_solution(best_weights, scn, frame_stride=2)
